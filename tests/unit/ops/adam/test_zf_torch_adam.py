@@ -187,6 +187,54 @@ def test_against_torch_adamw(Opt):
     _compare_with_torch_adamw(param, opt)
 
 
+def _selected_values(Opt, param):
+    data = param.ds_tensor.view(param.ds_shape) if Opt is ZenFlowSelectiveAdamW_stage3 else param.data
+    if param.dim() == 1:
+        return data
+    return data[param.selected_indices, :] if Opt is ZenFlowSelectiveAdamW_stage3 else data[:, param.selected_indices]
+
+
+@pytest.mark.parametrize("Opt", [ZenFlowSelectiveAdamW, ZenFlowSelectiveAdamW_stage3])
+@pytest.mark.parametrize("entry_point", ["step", "group_step"])
+@pytest.mark.parametrize("offload", [False, True])
+def test_params_without_selected_grad_are_skipped(Opt, entry_point, offload):
+    # A group can hold parameters that this rank doesn't update: frozen ones, ones that got no gradient, and
+    # ZeRO-3 ones with no data on this rank. They must stay as they are and not shift the other updates.
+    never_selected = make_param(Opt, (4, 4))
+    weight = make_param(Opt, (4, 4), torch.tensor([0, 2]))
+    selected_before = make_param(Opt, (4, 4), torch.tensor([1, 3]))
+    selected_before.selected_grad = None
+    selected_before.temp_selected_param = None
+    bias = make_param(Opt, (4, ), torch.arange(4))
+
+    skipped = [
+        param.ds_tensor if Opt is ZenFlowSelectiveAdamW_stage3 else param.data
+        for param in (never_selected, selected_before)
+    ]
+    skipped_before = [data.clone() for data in skipped]
+    expected = []
+    for param in (weight, bias):
+        reference = Parameter(_selected_values(Opt, param).detach().clone())
+        reference.grad = param.selected_grad.clone()
+        torch.optim.AdamW([reference], lr=1e-2).step()
+        expected.append(reference.detach())
+        if offload:
+            param.exp_avg_cpu_data = torch.zeros(param.selected_grad.numel())
+            param.exp_avg_sq_cpu_data = torch.zeros(param.selected_grad.numel())
+
+    params = [never_selected, weight, selected_before, bias]
+    opt = Opt(params, lr=1e-2, offload=offload)
+    if entry_point == "step":
+        opt.step()
+    else:
+        opt.group_step(params if Opt is ZenFlowSelectiveAdamW_stage3 else {0: params})
+
+    for param, want in zip((weight, bias), expected):
+        torch.testing.assert_close(_selected_values(Opt, param).detach(), want)
+    for data, before in zip(skipped, skipped_before):
+        assert torch.equal(data, before)
+
+
 class _FakeNvmeSwapper:
     """Minimal stand-in for the partitioned-param NVMe swapper.
 
